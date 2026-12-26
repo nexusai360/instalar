@@ -32,13 +32,27 @@ senha_do_mac() {
 # renovando o sudo durante a sessão sem confirmações). Só quem abriu o laço solta: sem laço, nada a fazer.
 soltar_senha() {
   [ -n "${NEXUS_SUDO_LACO:-}" ] || return 0
-  kill "$NEXUS_SUDO_LACO" 2>/dev/null || true
+  kill "$NEXUS_SUDO_LACO" 2>/dev/null || true # motivo: o laço pode já ter acabado
   NEXUS_SUDO_LACO=""
-  sudo -k 2>/dev/null || true
+  sudo -k 2>/dev/null || true # motivo: sem senha guardada, nada a soltar
 }
 # Livro do que esta instalação pôs no Mac (spec D18): uma linha por item, só o que não existia antes; o desfazer do
 # instalar.sh lê de trás para a frente.
 anotar() { mkdir -p "$HOME/.nexus-workflow"; grep -qxF "$1" "$HOME/.nexus-workflow/feito.txt" 2>/dev/null || printf '%s\n' "$1" >> "$HOME/.nexus-workflow/feito.txt"; }
+# Nada calado (entrada única, spec 2026-12-24, D7). O motivo de uma falha: a última linha útil, sem controle nem cor, até
+# 160 caracteres, com o que parece segredo coberto. Ponto cego escrito: segredo solto, sem nome ao lado, passaria.
+limpar_saida() {
+  LC_ALL=C tr -d '\000-\010\013-\037\177' | sed -E -e 's/\[[0-9;]*m//g' | grep -v '^[[:space:]]*$' | tail -n 1 | sed -E \
+    -e 's#://[^/@[:space:]]+@#://***@#g' -e 's/([Bb][Ee][Aa][Rr][Ee][Rr])[[:space:]]+[^[:space:]]+/\1 ***/g' -e 's/gh[a-z]_[A-Za-z0-9]+/***/g' \
+    -e "s/(([Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Nn][Hh][Aa]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Kk][Ee][Yy])[\"']?[[:space:]]*[=:][[:space:]]*[\"']?)[^[:space:]\"',]+/\\1***/g" | cut -c1-160
+}
+# Roda guardando a saída: `rodar` para na falha, `tentar` avisa e devolve 1. Os dois dizem o motivo e o próximo passo.
+SAIDA=""
+motivo_da_saida() { local m; m="$(printf '%s\n' "$SAIDA" | limpar_saida || true)"; printf '%s' "${m:+ ($m)}"; }
+rodar() { local frase="$1" depois="$2"; shift 2; SAIDA="$("$@" 2>&1)" || falha "$frase$(motivo_da_saida). $depois"; }
+tentar() { local frase="$1" depois="$2"; shift 2; SAIDA="$("$@" 2>&1)" || { aviso "$frase$(motivo_da_saida). $depois"; return 1; }; }
+# O ✓ de quem confere na hora.
+conferido() { local frase="$1"; shift; "$@" >/dev/null 2>&1 || return 1; feito "$frase"; }
 # <<< guia
 
 principal() {
@@ -75,11 +89,11 @@ principal() {
   hub() {
     local arq; arq="$(mktemp)"
     if [ "$1" = POST ]; then
-      CODIGO="$(printf '%s' "$3" | curl -sS -o "$arq" -w '%{http_code}' -X POST -H 'content-type: application/json' --data-binary @- "$HUB$2" 2>/dev/null)" || CODIGO=000
+      CODIGO="$(printf '%s' "$3" | curl -sS -o "$arq" -w '%{http_code}' -X POST -H 'content-type: application/json' --data-binary @- "$HUB$2" 2>/dev/null)" || CODIGO=000 # motivo: o 000 vira "O Nexus Hub não respondeu"
     else
       # O cabeçalho com o segredo da consulta vai por arquivo (600), nunca na linha de comando: o `ps` mostra o argv.
       local cab; cab="$(mktemp)"; chmod 600 "$cab"; printf '%s\n' "$3" > "$cab"
-      CODIGO="$(curl -sS -o "$arq" -w '%{http_code}' -H "@$cab" "$HUB$2" 2>/dev/null)" || CODIGO=000
+      CODIGO="$(curl -sS -o "$arq" -w '%{http_code}' -H "@$cab" "$HUB$2" 2>/dev/null)" || CODIGO=000 # motivo: a consulta se repete até o prazo
       rm -f "$cab"
     fi
     CORPO="$(cat "$arq")"; rm -f "$arq"
@@ -97,11 +111,14 @@ principal() {
   passo 1 "$TOTAL" "Quem é você"
   local NOME="" GH_LOGIN="" GH_ID="" ACEITE=""
   local salvo=""; [ -f "$ESTADO" ] && salvo="$(cat "$ESTADO")"
+  # O GitHub de quem estava neste Mac: só ele sai no passo 2, na troca de pessoa (entrada única, D10).
+  local gh_anterior; gh_anterior="$(campo "$salvo" trocaDeGithub)"
   local vence; vence="$(numero "$salvo" tokenVence)"
   # Rodada de novo: Mac já conectado ao juiz, ou a rodada anterior caiu no meio com o token ainda válido. Nada a pedir.
   if grep -q '"conectado": *true' <<< "$salvo" || { [ -n "$(campo "$salvo" token)" ] && [ "${vence:-0}" -gt "$(date +%s)" ]; }; then
-    NOME="$(campo "$salvo" nome)"; GH_LOGIN="$(campo "$salvo" githubLogin)"; GH_ID="$(numero "$salvo" githubId)"; ACEITE="$(campo "$salvo" termosAceitosEm)"
-    feito "$NOME · time Nexus · ativo"
+    NOME="$(campo "$salvo" nome)"; GH_LOGIN="$(campo "$salvo" githubLogin)"; GH_ID="$(numero "$salvo" githubId)"
+    # Só o arquivo deste Mac diz quem é: quem confere a conta é o servidor, no passo 4.
+    aviso "Olá, $NOME."
   else
     trap 'printf "\n"; aviso "Instalação interrompida. Nada foi instalado."; exit 130' INT
     # O Hub recusa (422) o nome acima de 120 caracteres.
@@ -139,6 +156,13 @@ principal() {
     [ -n "$NOME" ] && [ -n "$TOKEN" ] || hub_fora
     # O contrato com o instalar.sh (spec D5): pasta 700, arquivo 600.
     mkdir -p "$PASTA"; chmod 700 "$PASTA"
+    # Outra pessoa neste Mac: o arquivo de quem estava fica ao lado, e o `wf pronto` monta a troca (uma regra só, a dele).
+    # Já havia um: a troca anterior não terminou, e vale quem estava primeiro.
+    local antes_nome antes_gh; antes_nome="$(campo "$salvo" nome)"; antes_gh="$(campo "$salvo" githubLogin)"
+    if [ -n "$antes_nome" ] && [ "$antes_nome" != "$NOME" ]; then
+      gh_anterior="$gh_anterior,$antes_gh"
+      [ -e "$PASTA/instalacao-anterior.json" ] || ( umask 077; printf '%s\n' "$salvo" > "$PASTA/instalacao-anterior.json" )
+    fi
     # Campo a campo pelo mesmo formato (o printf repete o formato para cada par).
     texto() { printf '"%s"' "$(escapar "$1")"; }
     ( umask 077
@@ -149,9 +173,9 @@ principal() {
         printf '\n}\n'; } > "$ESTADO" )
     chmod 600 "$ESTADO"
     trap - INT
-    feito "$NOME · time Nexus · ativo"
+    feito "$NOME · time Nexus · ativo" # conferido: o Hub respondeu "conectada" agora
   fi
-  if [ -n "$ACEITE" ]; then feito "Termos de Uso aceitos em $ACEITE"; fi
+  if [ -n "$ACEITE" ]; then feito "Termos de Uso aceitos em $ACEITE"; fi # conferido: a data veio do Hub agora
 
   # 2. O GitHub da ficha do Hub (spec D6).
   passo 2 "$TOTAL" "GitHub"
@@ -171,16 +195,31 @@ principal() {
     anotar "formula gh"
   fi
   local minusc; minusc="$(printf '%s' "$GH_LOGIN" | tr '[:upper:]' '[:lower:]')"
-  quem() { gh api user --jq '.login + " " + (.id|tostring)' 2>/dev/null | tr '[:upper:]' '[:lower:]'; }
-  local atual=""
+  # A conta ativa no gh, em `atual`. O motivo vai por arquivo: o aviso de versão nova do gh sai na mesma saída de erro.
+  local atual="" erro_gh; erro_gh="$(mktemp)"
+  ler_conta() {
+    atual="$(gh api user --jq '.login + " " + (.id|tostring)' 2>"$erro_gh")" || { SAIDA="$(cat "$erro_gh")"; falha "O GitHub não respondeu$(motivo_da_saida). Rode o comando de novo."; }
+    atual="$(printf '%s' "$atual" | tr '[:upper:]' '[:lower:]')"
+  }
   if gh auth status >/dev/null 2>&1; then
-    atual="$(quem)"
+    ler_conta
     # A conta da ficha entre várias do gh: troca para ela.
-    if [ "${atual%% *}" != "$minusc" ] && gh auth switch -h github.com -u "$GH_LOGIN" >/dev/null 2>&1; then atual="$(quem)"; fi
-  else
+    if [ "${atual%% *}" != "$minusc" ] && gh auth switch -h github.com -u "$GH_LOGIN" >/dev/null 2>&1; then ler_conta; fi
+    # O GitHub que sobrou da pessoa anterior sai; qualquer outro segue recusado abaixo.
+    local deixou="${atual%% *}"
+    if [ -n "$deixou" ] && [ "$deixou" != "$minusc" ]; then
+      case ",$(printf '%s' "$gh_anterior" | tr '[:upper:]' '[:lower:]')," in
+        *",$deixou,"*)
+          local motivo_gh
+          motivo_gh="$(gh auth logout -h github.com -u "$deixou" 2>&1)" || falha "Não foi possível tirar o GitHub $deixou deste Mac${motivo_gh:+ (${motivo_gh##*$'\n'})}. Fale com o administrador."
+          atual="" ;;
+      esac
+    fi
+  fi
+  if [ -z "$atual" ]; then
     fazendo "Entrando no GitHub. O código do GitHub aparece aqui; cole no site que abriu."
     gh auth login -h github.com -p https -w < "$TTY" || falha "A entrada no GitHub não foi concluída. Rode o comando de novo."
-    atual="$(quem)"
+    ler_conta
   fi
   if [ "${atual%% *}" != "$minusc" ] || { [ -n "$GH_ID" ] && [ "${atual#* }" != "$GH_ID" ]; }; then
     falha "Este Mac está no GitHub ${atual%% *}; a sua ficha tem $GH_LOGIN. Fale com o administrador. $NAO_INSTALADO"
@@ -192,7 +231,7 @@ principal() {
       *) falha "Sem conexão com o GitHub. Rode o comando de novo." ;;
     esac
   fi
-  feito "GitHub conectado"
+  feito "GitHub conectado" # conferido: a conta e o acesso ao pacote, acima
 
   # 3 a 6: o instalar.sh do pacote privado. Global, não local: o trap de saída roda depois da função.
   TMP_INSTALAR="$(mktemp)"
